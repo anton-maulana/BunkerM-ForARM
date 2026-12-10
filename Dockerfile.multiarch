@@ -30,7 +30,7 @@ RUN apk update && apk add --no-cache \
 # Set up frontend build environment
 FROM base AS frontend-build
 
-ENV NODE_OPTIONS="--max-old-space-size=4096"
+ENV NODE_OPTIONS="--max-old-space-size=1024"
 
 # Set working directory for frontend
 WORKDIR /frontend
@@ -47,6 +47,12 @@ COPY frontend .
 
 # Build frontend
 RUN npm run build
+
+# Prepare dist for nginx: copy Next.js standalone + static files
+RUN cp -r .next/static .next/standalone/.next/static && \
+    cp -r public .next/standalone/public && \
+    mkdir -p .next/standalone/data
+RUN mkdir -p /frontend/dist/_next &&     cp -r .next/static /frontend/dist/_next/static 2>/dev/null || true &&     cp -r public/* /frontend/dist/ 2>/dev/null || true
 
 # Create runtime config template
 RUN echo 'window.__runtime_config__ = { \
@@ -99,7 +105,7 @@ RUN pip install --upgrade pip && \
     python-json-logger \
     aiofiles \
     types-aiofiles \
-    typing-extensions 
+    typing-extensions
 
 # Install cryptography packages separately to handle dependencies better
 RUN pip install --no-cache-dir \
@@ -111,6 +117,16 @@ RUN pip install --no-cache-dir \
 RUN pip install --no-cache-dir \
 fastapi-jwt-auth \
 fastapi-limiter
+
+# Additional dependencies required by smart-anomaly and agent-api
+RUN pip install --no-cache-dir \
+    sqlalchemy[asyncio] \
+    aiosqlite \
+    alembic \
+    httpx \
+    numpy \
+    apscheduler \
+    asyncpg
 
 # Configure nginx
 RUN mkdir -p /run/nginx
@@ -136,12 +152,17 @@ RUN echo 'server {' > /etc/nginx/http.d/default.conf && \
     echo '        set $cors_origin "*";' >> /etc/nginx/http.d/default.conf && \
     echo '    }' >> /etc/nginx/http.d/default.conf && \
     echo '    location / {' >> /etc/nginx/http.d/default.conf && \
-    echo '        root /usr/share/nginx/html;' >> /etc/nginx/http.d/default.conf && \
-    echo '        try_files $uri $uri/ /index.html;' >> /etc/nginx/http.d/default.conf && \
-    echo '        add_header Cache-Control "no-store, no-cache, must-revalidate";' >> /etc/nginx/http.d/default.conf && \
+    echo '        proxy_pass http://127.0.0.1:8000;' >> /etc/nginx/http.d/default.conf && \
+    echo '        proxy_http_version 1.1;' >> /etc/nginx/http.d/default.conf && \
+    echo '        proxy_set_header Upgrade $http_upgrade;' >> /etc/nginx/http.d/default.conf && \
+    echo '        proxy_set_header Connection "upgrade";' >> /etc/nginx/http.d/default.conf && \
+    echo '        proxy_set_header Host $host;' >> /etc/nginx/http.d/default.conf && \
+    echo '        proxy_set_header X-Real-IP $remote_addr;' >> /etc/nginx/http.d/default.conf && \
+    echo '        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;' >> /etc/nginx/http.d/default.conf && \
+    echo '        proxy_set_header X-Forwarded-Proto $scheme;' >> /etc/nginx/http.d/default.conf && \
     echo '    }' >> /etc/nginx/http.d/default.conf && \
     echo '    location /api/ {' >> /etc/nginx/http.d/default.conf && \
-    echo '        proxy_pass http://127.0.0.1:8000/;' >> /etc/nginx/http.d/default.conf && \
+    echo '        proxy_pass http://127.0.0.1:8000/api/;' >> /etc/nginx/http.d/default.conf && \
     echo '        proxy_http_version 1.1;' >> /etc/nginx/http.d/default.conf && \
     echo '        proxy_set_header Upgrade $http_upgrade;' >> /etc/nginx/http.d/default.conf && \
     echo '        proxy_set_header Connection "upgrade";' >> /etc/nginx/http.d/default.conf && \
@@ -174,6 +195,10 @@ RUN chmod +x /docker-entrypoint.d/config-env.sh
 # Copy the built frontend and config.js
 COPY --from=frontend-build /frontend/dist /usr/share/nginx/html/
 COPY --from=frontend-build /frontend/dist/config.js /usr/share/nginx/html/
+
+# Copy Next.js standalone server (serves frontend + API proxy on port 8000)
+COPY --from=frontend-build /frontend/.next/standalone /nextjs
+RUN mkdir -p /nextjs/data
 
 # Copy frontend source for auth-api
 COPY frontend /frontend
@@ -253,7 +278,7 @@ ENV MQTT_BROKER=localhost \
     LOG_LEVEL=INFO \
     API_LOG_FILE=/var/log/api/api_activity.log \
     VITE_AWS_BRIDGE_API_URL=http://localhost:2000/api/aws-bridge \
-    MOSQUITTO_PASSWD_PATH=/etc/mosquitto/mosquitto_passwd    
+    MOSQUITTO_PASSWD_PATH=/etc/mosquitto/mosquitto_passwd
 
 RUN mkdir -p /var/lib/mosquitto/db && \
     mkdir -p /var/log/mosquitto && \
@@ -283,7 +308,7 @@ chmod 755 /app/config
 # Copy config API files
 COPY backend/app/config/mosquitto_config.py /app/config/
 COPY backend/app/config/main.py /app/config/
-COPY backend/app/config/.env /app/config/
+COPY backend/app/config/.env.example /app/config/.env
 
 # Set Python path
 ENV PYTHONPATH=/app/monitor:$PYTHONPATH \
